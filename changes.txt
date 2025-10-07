@@ -1,0 +1,1 @@
+Initial Commit: Basic socket connection with AES E2E encryption
