@@ -1,7 +1,6 @@
 # server.py
 import os
-import json
-from typing import Dict, Optional
+from typing import Dict
 
 from flask import Flask, request
 from flask_socketio import SocketIO, emit, disconnect
@@ -14,44 +13,66 @@ from crypto_utils import (
 
 load_dotenv()
 
-HOST = os.getenv("CHAT_HOST", "0.0.0.0")
+HOST = os.getenv("CHAT_HOST", "127.0.0.1")   # tunnel hits localhost
 PORT = int(os.getenv("CHAT_PORT", "7000"))
-CORS_ORIGINS = os.getenv("CORS_ORIGINS", "*")  # lock this down if you want
+CORS_ORIGINS = ["https://flask.cgunnels.org"]  # tighten CORS
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = os.getenv("FLASK_SECRET", os.urandom(16).hex())
 
-# Use eventlet for robust WebSocket support behind Cloudflare tunnels
+# Polling-only (Werkzeug + Cloudflare friendly)
 socketio = SocketIO(
     app,
-    cors_allowed_origins=["https://flask.cgunnels.org"],  # not '*'
+    cors_allowed_origins=CORS_ORIGINS,
     async_mode="threading",
-    allow_upgrades=False,  # force long-polling (no WS upgrade)
-    # (optional) logger=True, engineio_logger=True,
+    allow_upgrades=False,
+    # logger=True, engineio_logger=True,  # uncomment for debug
 )
 
-# Server static (long-lived) ECC keypair
+# ---- Keys and state ---------------------------------------------------------
 SERVER_PRIV = generate_ec_keypair()
 SERVER_PUB_PEM = serialize_public_key_pem(SERVER_PRIV.public_key())
 
-# In-memory session state
-# sid -> { "username": str, "client_pub_pem": str, "aes_key": bytes }
+# sid -> { "username": str, "client_pub_pem": str|None, "aes_key": bytes|None }
 clients: Dict[str, Dict] = {}
 
+def current_participants():
+    return sorted([v["username"] for v in clients.values() if v.get("username")])
+
+def broadcast_participants():
+    """Send the current participants list to everyone (plaintext event)."""
+    socketio.emit("participants", {"users": current_participants()})
+
+def broadcast_system(message: str):
+    """Encrypt and send a system message to every handshaken client."""
+    for rsid, recip in clients.items():
+        key = recip.get("aes_key")
+        if not key:
+            continue
+        bundle = aesgcm_encrypt(key, message.encode(), aad=b"chat")
+        socketio.emit(
+            "chat_message_encrypted",
+            {"from": "system", "bundle": bundle.__dict__},
+            to=rsid
+        )
+
+# ---- HTTP -------------------------------------------------------------------
 @app.route("/")
 def index():
     return "Encrypted Chat Server is running."
 
+# ---- Socket.IO events -------------------------------------------------------
 @socketio.on("connect")
 def on_connect():
-    # You can pass ?username=YourName in the client connection URL
-    username = request.args.get("username", f"user_{request.sid[:6]}")
     sid = request.sid
+    username = request.args.get("username", f"user_{sid[:6]}")
     clients[sid] = {"username": username, "client_pub_pem": None, "aes_key": None}
 
-    # Send server pubkey to client to kick off ECDH
     emit("server_pubkey", {"server_pub_pem": SERVER_PUB_PEM})
     print(f"[+] {username} connected ({sid})")
+
+    # Update presence for everyone
+    broadcast_participants()
 
 @socketio.on("client_pubkey")
 def on_client_pubkey(data):
@@ -80,16 +101,21 @@ def on_client_pubkey(data):
 
     # Confirm to client that session is established
     emit("handshake_complete", {"ok": True})
-    # Optionally send a system message (encrypted) just to this client
+
+    # Optional: encrypted welcome (per-client)
     sys_msg = f"Welcome {entry['username']}! Handshake complete."
-    bundle = aesgcm_encrypt(aes_key, sys_msg.encode(), aad=b"chat")  # was b"sysmsg"
+    bundle = aesgcm_encrypt(aes_key, sys_msg.encode(), aad=b"chat")
     emit("chat_message_encrypted", {"from": "system", "bundle": bundle.__dict__})
+
+    # Announce join to everyone (encrypted) + refresh presence
+    broadcast_participants()
+    broadcast_system(f"{entry['username']} has joined the chat.")
 
 @socketio.on("chat_message_encrypted")
 def on_chat_message_encrypted(data):
     """
     Client -> Server: { "bundle": {nonce_b64, ct_b64} }
-    Server decrypts using the sender's key and re-encrypts separately per recipient.
+    Server decrypts with sender's key and re-encrypts separately per recipient.
     """
     sid = request.sid
     sender = clients.get(sid)
@@ -110,23 +136,32 @@ def on_chat_message_encrypted(data):
 
     # Re-encrypt for each connected client
     for rsid, recip in clients.items():
-        if not recip.get("aes_key"):
+        key = recip.get("aes_key")
+        if not key:
             continue
-        out_bundle = aesgcm_encrypt(recip["aes_key"], message_text.encode(), aad=b"chat")
+        out_bundle = aesgcm_encrypt(key, message_text.encode(), aad=b"chat")
         socketio.emit(
             "chat_message_encrypted",
             {"from": sender["username"], "bundle": out_bundle.__dict__},
             to=rsid
         )
 
+@socketio.on("who")
+def on_who():
+    emit("participants", {"users": current_participants()})
+
 @socketio.on("disconnect")
 def on_disconnect():
     sid = request.sid
     entry = clients.pop(sid, None)
     if entry:
-        print(f"[-] {entry['username']} disconnected ({sid})")
+        username = entry.get("username", "someone")
+        print(f"[-] {username} disconnected ({sid})")
+        # Update presence, then announce departure
+        broadcast_participants()
+        broadcast_system(f"{username} has left the chat.")
 
+# ---- Main -------------------------------------------------------------------
 if __name__ == "__main__":
-    # Bind to 0.0.0.0:7000 so the Cloudflare HTTP tunnel can reach it.
     print(f"Starting Encrypted Chat Server on {HOST}:{PORT} ...")
-    socketio.run(app, host="127.0.0.1", port=7000, allow_unsafe_werkzeug=True)
+    socketio.run(app, host=HOST, port=PORT, allow_unsafe_werkzeug=True)

@@ -4,7 +4,8 @@ import time
 import urllib.parse
 import socketio
 from typing import Optional
-
+from typing import Dict
+from flask import request
 from crypto_utils import (
     generate_ec_keypair, serialize_public_key_pem, load_public_key_pem,
     derive_shared_key, aesgcm_encrypt, aesgcm_decrypt, CipherBundle
@@ -12,6 +13,28 @@ from crypto_utils import (
 
 SERVER_URL_DEFAULT = "http://flask.cgunnels.org"
 SERVER_URL = "https://flask.cgunnels.org"
+clients: Dict[str, Dict] = {}
+
+def current_participants():
+    """Return sorted list of connected usernames based on our clients map."""
+    return sorted([v["username"] for v in clients.values() if v.get("username")])
+
+def broadcast_participants():
+    """Send the current list to everyone (plaintext event)."""
+    socketio.emit("participants", {"users": current_participants()})
+
+def broadcast_system(message: str):
+    """Encrypt and send a system message to each *handshaken* client."""
+    for rsid, recip in clients.items():
+        key = recip.get("aes_key")
+        if not key:
+            continue
+        bundle = aesgcm_encrypt(key, message.encode("utf-8"), aad=b"chat")
+        socketio.emit(
+            "chat_message_encrypted",
+            {"from": "system", "bundle": bundle.__dict__},
+            to=rsid
+        )
 
 class ChatClient:
     def __init__(self, server_url: str, username: str):
@@ -30,6 +53,9 @@ class ChatClient:
         def connect():
             print("[i] Connected to server, waiting for server pubkey...")
             
+        @self.sio.event
+        def disconnect():
+            print("[client] disconnected.")
 
         @self.sio.on("server_pubkey")
         def _server_pubkey(data):
@@ -77,6 +103,12 @@ class ChatClient:
         def connect_error(data):
             print(f"[!] connect_error: {data}")
 
+        @self.sio.on("participants")
+        def _participants(data):
+            users = data.get("users", [])
+            print(f"[participants] {', '.join(users) if users else '(none)'}")
+
+
     def connect(self):
         # Append username as query param
         url = self.server_url
@@ -102,16 +134,29 @@ class ChatClient:
             except EOFError:
                 text = "/quit"
 
-            if text.strip().lower() in ("/quit", "/exit"):
+            cmd = text.strip().lower()
+
+            # show current participants
+            if cmd in ("/who", "/participants"):
+                self.sio.emit("who")
+                # Optional immediate feedback while waiting on server reply:
+                # print("[participants] (request sent)")
+                continue
+
+            # quit cleanly
+            if cmd in ("/quit", "/exit"):
+                print("[client] disconnecting…")
                 self.sio.disconnect()
                 return
 
             if not self.aes_key:
-                print("[i] Still negotiating keys. Please wait…")
+                # Optional: uncomment if you want a hint
+                # print("[i] Still negotiating keys. Please wait…")
                 continue
 
             bundle = aesgcm_encrypt(self.aes_key, text.encode("utf-8"), aad=b"chat")
             self.sio.emit("chat_message_encrypted", {"bundle": bundle.__dict__})
+
 
 def main():
     username = input("Choose a username: ").strip() or "guest"

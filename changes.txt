@@ -1,1 +1,4 @@
-Initial Commit: Basic socket connection with AES E2E encryption
+Added connect/disconnect announcement.
+Added /who cmd to see participants
+Added log of current participants.
+Fixed /quit and /exit commands.
