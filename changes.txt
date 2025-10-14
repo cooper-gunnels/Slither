@@ -1,4 +1,12 @@
-Added connect/disconnect announcement.
-Added /who cmd to see participants
-Added log of current participants.
-Fixed /quit and /exit commands.
+slither_v3
+    Added salt/noise functions.
+    Added setup commands.
+    Fixed delay in user disconnect message by decreasing ping time.
+    Updated crypto_utils.py
+slither_v2
+    Added connect/disconnect announcement.
+    Added /who cmd to see participants
+    Added log of current participants.
+    Fixed /quit and /exit commands.
+slither_v1
+    functional chat with encryption

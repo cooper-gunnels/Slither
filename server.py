@@ -8,25 +8,29 @@ from dotenv import load_dotenv
 
 from crypto_utils import (
     generate_ec_keypair, serialize_public_key_pem, load_public_key_pem,
-    derive_shared_key, aesgcm_encrypt, aesgcm_decrypt, CipherBundle
+    derive_shared_key, aesgcm_encrypt, aesgcm_decrypt, CipherBundle,
+    handshake_salt
 )
 
 load_dotenv()
 
-HOST = os.getenv("CHAT_HOST", "127.0.0.1")   # tunnel hits localhost
+# Bind to localhost; Cloudflare Tunnel should proxy HTTP -> http://127.0.0.1:7000
+HOST = os.getenv("CHAT_HOST", "127.0.0.1")
 PORT = int(os.getenv("CHAT_PORT", "7000"))
-CORS_ORIGINS = ["https://flask.cgunnels.org"]  # tighten CORS
+CORS_ORIGINS = ["https://flask.cgunnels.org"]
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = os.getenv("FLASK_SECRET", os.urandom(16).hex())
 
-# Polling-only (Werkzeug + Cloudflare friendly)
+# Polling-only (Werkzeug + Cloudflare friendly) with tighter heartbeats
 socketio = SocketIO(
     app,
     cors_allowed_origins=CORS_ORIGINS,
     async_mode="threading",
-    allow_upgrades=False,
-    # logger=True, engineio_logger=True,  # uncomment for debug
+    allow_upgrades=False,   # force long-polling (no WS upgrade)
+    ping_interval=10,       # faster dead-client detection
+    ping_timeout=10,        # total ~20s worst-case
+    # logger=True, engineio_logger=True,  # uncomment to debug
 )
 
 # ---- Keys and state ---------------------------------------------------------
@@ -44,12 +48,12 @@ def broadcast_participants():
     socketio.emit("participants", {"users": current_participants()})
 
 def broadcast_system(message: str):
-    """Encrypt and send a system message to every handshaken client."""
+    """Encrypt and send a system message to every handshaken client (with noise)."""
     for rsid, recip in clients.items():
         key = recip.get("aes_key")
         if not key:
             continue
-        bundle = aesgcm_encrypt(key, message.encode(), aad=b"chat")
+        bundle = aesgcm_encrypt(key, message.encode(), aad=b"chat", max_pad=64)
         socketio.emit(
             "chat_message_encrypted",
             {"from": "system", "bundle": bundle.__dict__},
@@ -90,7 +94,9 @@ def on_client_pubkey(data):
 
     try:
         client_pub = load_public_key_pem(client_pub_pem)
-        aes_key = derive_shared_key(SERVER_PRIV, client_pub)
+        # Derive AES key using salted HKDF bound to both public keys
+        salt = handshake_salt(SERVER_PUB_PEM, client_pub_pem)
+        aes_key = derive_shared_key(SERVER_PRIV, client_pub, salt=salt)
     except Exception as e:
         emit("error", {"message": f"Key negotiation failed: {e}"})
         disconnect()
@@ -102,9 +108,9 @@ def on_client_pubkey(data):
     # Confirm to client that session is established
     emit("handshake_complete", {"ok": True})
 
-    # Optional: encrypted welcome (per-client)
+    # Encrypted welcome (per-client) with padding + per-message AAD salt
     sys_msg = f"Welcome {entry['username']}! Handshake complete."
-    bundle = aesgcm_encrypt(aes_key, sys_msg.encode(), aad=b"chat")
+    bundle = aesgcm_encrypt(aes_key, sys_msg.encode(), aad=b"chat", max_pad=64)
     emit("chat_message_encrypted", {"from": "system", "bundle": bundle.__dict__})
 
     # Announce join to everyone (encrypted) + refresh presence
@@ -114,7 +120,7 @@ def on_client_pubkey(data):
 @socketio.on("chat_message_encrypted")
 def on_chat_message_encrypted(data):
     """
-    Client -> Server: { "bundle": {nonce_b64, ct_b64} }
+    Client -> Server: { "bundle": {nonce_b64, ct_b64, [aad_b64]} }
     Server decrypts with sender's key and re-encrypts separately per recipient.
     """
     sid = request.sid
@@ -125,7 +131,11 @@ def on_chat_message_encrypted(data):
 
     try:
         b = data.get("bundle", {})
-        bundle = CipherBundle(nonce_b64=b["nonce_b64"], ct_b64=b["ct_b64"])
+        bundle = CipherBundle(
+            nonce_b64=b["nonce_b64"],
+            ct_b64=b["ct_b64"],
+            aad_b64=b.get("aad_b64"),
+        )
         plaintext = aesgcm_decrypt(sender["aes_key"], bundle, aad=b"chat")
         message_text = plaintext.decode("utf-8", errors="replace")
     except Exception as e:
@@ -134,12 +144,12 @@ def on_chat_message_encrypted(data):
 
     print(f"[msg] {sender['username']}: {message_text}")
 
-    # Re-encrypt for each connected client
+    # Re-encrypt for each connected client (with noise)
     for rsid, recip in clients.items():
         key = recip.get("aes_key")
         if not key:
             continue
-        out_bundle = aesgcm_encrypt(key, message_text.encode(), aad=b"chat")
+        out_bundle = aesgcm_encrypt(key, message_text.encode(), aad=b"chat", max_pad=64)
         socketio.emit(
             "chat_message_encrypted",
             {"from": sender["username"], "bundle": out_bundle.__dict__},
@@ -150,6 +160,20 @@ def on_chat_message_encrypted(data):
 def on_who():
     emit("participants", {"users": current_participants()})
 
+@socketio.on("client_quit")
+def on_client_quit(data):
+    """Immediate, explicit departure from a client (/quit)."""
+    sid = request.sid
+    entry = clients.pop(sid, None)
+    if entry:
+        username = entry.get("username", "someone")
+        print(f"[-] {username} quit ({sid})")
+        # Update presence for everyone, then announce the departure (encrypted)
+        broadcast_participants()
+        broadcast_system(f"{username} has left the chat.")
+    # Close the Engine.IO session as well
+    disconnect(sid=sid)
+
 @socketio.on("disconnect")
 def on_disconnect():
     sid = request.sid
@@ -157,7 +181,7 @@ def on_disconnect():
     if entry:
         username = entry.get("username", "someone")
         print(f"[-] {username} disconnected ({sid})")
-        # Update presence, then announce departure
+        # Update presence, then announce departure (encrypted)
         broadcast_participants()
         broadcast_system(f"{username} has left the chat.")
 
