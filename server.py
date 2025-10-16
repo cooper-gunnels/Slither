@@ -1,5 +1,6 @@
 # server.py
 import os
+import time
 from typing import Dict
 
 from flask import Flask, request
@@ -160,20 +161,34 @@ def on_chat_message_encrypted(data):
 def on_who():
     emit("participants", {"users": current_participants()})
 
+
 @socketio.on("client_quit")
 def on_client_quit(data):
-    """Immediate, explicit departure from a client (/quit)."""
+    """Immediate, explicit departure from a client (/quit) with ACK."""
     sid = request.sid
     entry = clients.pop(sid, None)
     if entry:
         username = entry.get("username", "someone")
         print(f"[-] {username} quit ({sid})")
-        # Update presence for everyone, then announce the departure (encrypted)
         broadcast_participants()
         broadcast_system(f"{username} has left the chat.")
-    # Close the Engine.IO session as well
-    disconnect(sid=sid)
 
+    # 1) Return an ACK to the client emit(callback=...) immediately.
+    #    The return value is delivered as the Socket.IO ACK.
+    ack = {"ok": True}
+
+    # 2) Schedule the disconnect a moment later so the ACK has time to go out.
+    socketio.start_background_task(_delayed_disconnect, sid)
+
+    return ack  # <-- THIS is the ACK for the client's emit callback
+
+
+def _delayed_disconnect(sid):
+    time.sleep(0.05)  # tiny delay to let the ACK flush
+    try:
+        disconnect(sid=sid)
+    except Exception:
+        pass
 @socketio.on("disconnect")
 def on_disconnect():
     sid = request.sid
