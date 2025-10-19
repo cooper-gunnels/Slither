@@ -1,305 +1,214 @@
 # gui_client.py
+import urllib.parse
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog
-import threading
-import queue
-import time
-import urllib.parse
+from typing import Optional, Dict
+
 import socketio
-from typing import Optional
 
 from crypto_utils import (
     generate_ec_keypair, serialize_public_key_pem, load_public_key_pem,
-    derive_shared_key, aesgcm_encrypt, aesgcm_decrypt, CipherBundle, handshake_salt
+    derive_shared_key, aesgcm_encrypt, aesgcm_decrypt, CipherBundle
 )
 
-SERVER_URL = "https://flask.cgunnels.org"  # Cloudflare tunnel (polling-only)
+SERVER_URL = "https://flask.cgunnels.org"
+AAD_COMPAT = b"chat"
+USE_SALT = False
 
 
-class GUIChatClient:
-    def __init__(self, username: str, server_url: str = SERVER_URL):
-        # ---- UI state
+def _salt_from_pubkeys(pem_a: str, pem_b: str) -> bytes:
+    a = pem_a.encode("utf-8"); b = pem_b.encode("utf-8")
+    return (a + b) if a < b else (b + a)
+
+
+class ChatGUI:
+    def __init__(self, username: str):
         self.username = username
-        self.server_url = server_url
-        self.msg_q: "queue.Queue[tuple]" = queue.Queue()
-        self.connected = False
+        self.self_sid: Optional[str] = None
 
-        # ---- Crypto/session
         self.priv = generate_ec_keypair()
-        self.aes_key: Optional[bytes] = None
+        self.pub_pem = serialize_public_key_pem(self.priv.public_key())
 
-        # ---- Socket.IO client
-        self.sio = socketio.Client(reconnection=True, logger=False, engineio_logger=False)
-        self._register_handlers()
+        self.peers: Dict[str, Dict[str, Optional[str]]] = {}
 
-        # ---- Build UI
+        self.sio = socketio.Client(
+            reconnection=True,
+            logger=False,
+            engineio_logger=False,
+            request_timeout=15,
+        )
+
         self.root = tk.Tk()
-        self.root.title(f"Slither")
+        self.root.title("Encrypted Chat (E2EE)")
+        self.root.geometry("900x580")
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
-        # Layout grid
-        self.root.columnconfigure(0, weight=1)
-        self.root.rowconfigure(0, weight=1)
+        self._build_widgets()
+        self._register_handlers()
+        self._connect()
 
-        main = ttk.Frame(self.root, padding=8)
-        main.grid(row=0, column=0, sticky="nsew")
-        main.columnconfigure(0, weight=3)
-        main.columnconfigure(1, weight=1)
-        main.rowconfigure(0, weight=1)
-        main.rowconfigure(1, weight=0)
+    def _build_widgets(self):
+        top = ttk.Frame(self.root, padding=8); top.pack(side=tk.TOP, fill=tk.X)
+        self.lbl_status = ttk.Label(top, text="Not connected"); self.lbl_status.pack(side=tk.LEFT)
+        ttk.Button(top, text="Refresh Users", command=self._ask_user_list).pack(side=tk.RIGHT)
 
-        # Chat display
-        chat_frame = ttk.Frame(main)
-        chat_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-        chat_frame.rowconfigure(0, weight=1)
-        chat_frame.columnconfigure(0, weight=1)
+        center = ttk.Frame(self.root, padding=8); center.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
-        self.chat_text = tk.Text(chat_frame, wrap="word", state="disabled", height=24)
-        chat_scroll = ttk.Scrollbar(chat_frame, command=self.chat_text.yview)
-        self.chat_text.configure(yscrollcommand=chat_scroll.set)
-        self.chat_text.grid(row=0, column=0, sticky="nsew")
-        chat_scroll.grid(row=0, column=1, sticky="ns")
+        msg_frame = ttk.Frame(center); msg_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.txt = tk.Text(msg_frame, state=tk.DISABLED, wrap=tk.WORD); self.txt.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb = ttk.Scrollbar(msg_frame, command=self.txt.yview); sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.txt["yscrollcommand"] = sb.set
 
-        # Participants
-        part_frame = ttk.LabelFrame(main, text="Participants")
-        part_frame.grid(row=0, column=1, sticky="nsew")
-        part_frame.rowconfigure(0, weight=1)
-        part_frame.columnconfigure(0, weight=1)
+        side = ttk.Frame(center); side.pack(side=tk.RIGHT, fill=tk.Y)
+        ttk.Label(side, text="Participants").pack(anchor="w")
+        self.part_list = tk.Listbox(side, height=20); self.part_list.pack(fill=tk.Y)
 
-        self.part_list = tk.Listbox(part_frame, height=12)
-        part_scroll = ttk.Scrollbar(part_frame, command=self.part_list.yview)
-        self.part_list.configure(yscrollcommand=part_scroll.set)
-        self.part_list.grid(row=0, column=0, sticky="nsew")
-        part_scroll.grid(row=0, column=1, sticky="ns")
-
-        # Input row
-        input_frame = ttk.Frame(main)
-        input_frame.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
-
-        # columns: [name label][entry][send][who][quit]
-        input_frame.columnconfigure(0, weight=0)  # name label
-        input_frame.columnconfigure(1, weight=1)  # entry expands
-        input_frame.columnconfigure(2, weight=0)
-        input_frame.columnconfigure(3, weight=0)
-        input_frame.columnconfigure(4, weight=0)
-
-        # NEW: username preview label so users see how it will appear
-        name_label = ttk.Label(input_frame, text=f"[{self.username}]")
-        name_label.grid(row=0, column=0, sticky="w", padx=(0, 6))
-
-        self.entry = ttk.Entry(input_frame)
-        self.entry.grid(row=0, column=1, sticky="ew")
+        bottom = ttk.Frame(self.root, padding=8); bottom.pack(side=tk.BOTTOM, fill=tk.X)
+        self.me_label = ttk.Label(bottom, text=f"{self.username}:"); self.me_label.pack(side=tk.LEFT)
+        self.entry = ttk.Entry(bottom); self.entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=8)
         self.entry.bind("<Return>", self._on_send)
+        ttk.Button(bottom, text="Send", command=self._on_send).pack(side=tk.LEFT, padx=4)
+        ttk.Button(bottom, text="Quit", command=self._on_quit).pack(side=tk.LEFT)
 
-        send_btn = ttk.Button(input_frame, text="Send", command=self._on_send)
-        send_btn.grid(row=0, column=2, padx=(8, 0))
+    def _append(self, text: str):
+        self.txt.config(state=tk.NORMAL); self.txt.insert(tk.END, text + "\n"); self.txt.see(tk.END); self.txt.config(state=tk.DISABLED)
 
-        quit_btn = ttk.Button(input_frame, text="Quit", command=self._on_quit)
-        quit_btn.grid(row=0, column=4, padx=(8, 0))
-
-        # Start background tasks
-        threading.Thread(target=self._connect_thread, daemon=True).start()
-        self._drain_queue()
-
-    # ---------- Socket.IO handlers ----------
     def _register_handlers(self):
         @self.sio.event
         def connect():
-            self.connected = True
-            # Clear participants immediately on (re)connect
-            self.msg_q.put(("participants", []))
-            # Ask server for a fresh list right away
+            self.lbl_status.config(text="Connected (publishing key)")
+            self._append("[i] Connected. Announcing public key…")
+            self.sio.emit("announce_pubkey", {"pubkey_pem": self.pub_pem})
+            self._ask_user_list()
+
+        @self.sio.on("welcome")
+        def _welcome(data):
+            self.self_sid = data.get("sid")
+            self._append(f"[i] You are {self.username}")
+            self.lbl_status.config(text="Connected")
+
+        @self.sio.on("user_list")
+        def _user_list(data):
+            self.peers.clear(); self.part_list.delete(0, tk.END)
+            for u in data.get("users", []):
+                sid = u.get("sid"); uname = u.get("username") or "user"; pem = u.get("pubkey_pem")
+                self.peers[sid] = {"username": uname, "pubkey_pem": pem, "key": None}
+                label = uname + (" (you)" if sid == self.self_sid else "")
+                self.part_list.insert(tk.END, label)
+            self._ensure_keys_with_peers()
+
+        @self.sio.on("user_joined")
+        def _user_joined(data):
+            self._append(f"[i] {data.get('username','someone')} joined.")
+
+        @self.sio.on("user_left")
+        def _user_left(data):
+            self._append(f"[i] {data.get('username','someone')} left.")
+
+        @self.sio.on("recv_encrypted")
+        def _recv_encrypted(data):
+            from_sid = data.get("from_sid"); from_name = data.get("from_username", "user")
+            bundle = data.get("bundle", {})
+            if not from_sid or not bundle: return
+            key = self._ensure_key_with_peer(from_sid)
+            if not key:
+                self._append(f"[!] Missing key for {from_name} — cannot decrypt."); return
             try:
-                self.sio.emit("who")
-            except Exception:
-                pass
-            self._status("[i] Connected to server, waiting for server pubkey…")
-      
+                b = CipherBundle(nonce_b64=bundle["nonce_b64"], ct_b64=bundle["ct_b64"], aad_b64=bundle.get("aad_b64"))
+                msg = aesgcm_decrypt(key, b, aad=AAD_COMPAT).decode("utf-8", errors="replace")
+                self._append(f"[{from_name}] {msg}")
+            except Exception as e:
+                self._append(f"[!] Decrypt failed from {from_name}: {e}")
+
         @self.sio.event
         def disconnect():
-            self.connected = False
-            # Clear participants list when we disconnect
-            self.msg_q.put(("participants", []))
-            self._status("[i] Disconnected.")
+            self.lbl_status.config(text="Disconnected")
+            self._append("[i] Disconnected.")
 
-        @self.sio.event
-        def connect_error(data):
-            self._status(f"[connect_error] {data}")
-
-        @self.sio.on("server_pubkey")
-        def _server_pubkey(data):
-            try:
-                server_pub_pem = data["server_pub_pem"]
-                server_pub = load_public_key_pem(server_pub_pem)
-
-                my_pub_pem = serialize_public_key_pem(self.priv.public_key())
-                salt = handshake_salt(server_pub_pem, my_pub_pem)
-                self.aes_key = derive_shared_key(self.priv, server_pub, salt=salt)
-
-                # Wait until fully joined to the default namespace "/"
-                for _ in range(40):  # up to ~2s
-                    if self.sio.connected and "/" in getattr(self.sio, "namespaces", {"/"}):
-                        break
-                    time.sleep(0.05)
-
-                # Emit without explicit namespace (defaults to "/")
-                self.sio.emit("client_pubkey", {"client_pub_pem": my_pub_pem})
-            except Exception as e:
-                self._status(f"[!] Handshake error: {e}")
-                self.sio.disconnect()
-
-        @self.sio.on("handshake_complete")
-        def _handshake_complete(data):
-            if data.get("ok"):
-                self._status("[i] Secure session established.")
-                # Ask for fresh list post-handshake too
-                try: self.sio.emit("who")
-                except Exception: pass
-
-        @self.sio.on("chat_message_encrypted")
-        def _chat_message_encrypted(data):
-            if not self.aes_key:
-                return
-            try:
-                sender = data.get("from", "unknown")
-                b = data["bundle"]
-                bundle = CipherBundle(
-                    nonce_b64=b["nonce_b64"], ct_b64=b["ct_b64"], aad_b64=b.get("aad_b64")
-                )
-                pt = aesgcm_decrypt(self.aes_key, bundle, aad=b"chat")
-                msg = pt.decode("utf-8", errors="replace")
-                self._chat(f"[{sender}] {msg}")
-            except Exception as e:
-                self._status(f"[!] Decrypt failed: {e}")
-
-        @self.sio.on("participants")
-        def _participants(data):
-            users = data.get("users", [])
-            self.msg_q.put(("participants", users))
-
-        @self.sio.on("error")
-        def _error(data):
-            pass
-
-    # ---------- Background connect ----------
-    def _connect_thread(self):
+    def _connect(self):
         try:
-            url = self.server_url
-            sep = '&' if '?' in url else '?'
-            url = f"{url}{sep}username={urllib.parse.quote(self.username)}"
-            self.sio.connect(
-                url,
-                transports=["polling"],
-                headers={},
-                auth=None,
-                socketio_path="socket.io",
-            )
-            self._status("[i] Type in the box and press Enter. Use Quit to leave.")
-            self.sio.wait()
+            url = f"{SERVER_URL}{'&' if '?' in SERVER_URL else '?'}username={urllib.parse.quote(self.username)}"
+            self.sio.connect(url, transports=["polling"], headers={}, auth=None, socketio_path="socket.io")
+            self._append("[i] Type in the box and press Enter. Use Quit to leave.")
         except Exception as e:
-            self._status(f"[!] Connection error: {e}")
+            messagebox.showerror("Connect", f"Failed to connect: {e}", parent=self.root)
 
-    # ---------- UI thread-safe helpers ----------
-    def _chat(self, text: str):
-        self.msg_q.put(("chat", text))
+    def _ask_user_list(self):
+        if self.sio.connected:
+            try: self.sio.emit("list_users")
+            except Exception: pass
 
-    def _status(self, text: str):
-        self.msg_q.put(("status", text))
-
-    def _drain_queue(self):
+    def _ensure_key_with_peer(self, sid: str) -> Optional[bytes]:
+        if sid == self.self_sid: return None
+        rec = self.peers.get(sid); 
+        if not rec: return None
+        if rec.get("key"): return rec["key"]
+        pem_peer = rec.get("pubkey_pem"); 
+        if not pem_peer: return None
         try:
-            while True:
-                kind, payload = self.msg_q.get_nowait()
-                if kind in ("chat", "status"):
-                    self.chat_text.configure(state="normal")
-                    self.chat_text.insert("end", payload + "\n")
-                    self.chat_text.see("end")
-                    self.chat_text.configure(state="disabled")
-                elif kind == "participants":
-                    self.part_list.delete(0, "end")
-                    for u in payload:
-                        self.part_list.insert("end", u)
-                self.msg_q.task_done()
-        except queue.Empty:
-            pass
-        self.root.after(80, self._drain_queue)
+            peer_pub = load_public_key_pem(pem_peer)
+            salt = _salt_from_pubkeys(self.pub_pem, pem_peer) if USE_SALT else None
+            key = derive_shared_key(self.priv, peer_pub, salt=salt)
+            rec["key"] = key
+            return key
+        except Exception:
+            return None
 
-    # ---------- UI callbacks ----------
+    def _ensure_keys_with_peers(self):
+        for sid in list(self.peers.keys()):
+            if sid == self.self_sid: continue
+            self._ensure_key_with_peer(sid)
+
     def _on_send(self, event=None):
         text = self.entry.get().strip()
-        if not text:
-            return
-        self.entry.delete(0, "end")
+        if not text: return
+        self.entry.delete(0, tk.END)
+        if not self.sio.connected: return
 
-        if text.lower() in ("/who", "/participants"):
-            self._on_who()
-            return
-        if text.lower() in ("/quit", "/exit"):
-            self._on_quit()
-            return
+        bundles = {}
+        for sid, rec in self.peers.items():
+            if sid == self.self_sid: continue
+            key = rec.get("key") or self._ensure_key_with_peer(sid)
+            if not key: continue
+            b = aesgcm_encrypt(key, text.encode("utf-8"), aad=AAD_COMPAT)
+            bundles[sid] = b.__dict__
 
-        if not self.aes_key:
-            self._status("[i] Still negotiating keys…")
+        if not bundles:
+            self._append("[i] No recipients with keys yet. Click Refresh Users.")
             return
 
         try:
-            bundle = aesgcm_encrypt(self.aes_key, text.encode("utf-8"), aad=b"chat", max_pad=64)
-            self.sio.emit("chat_message_encrypted", {"bundle": bundle.__dict__})
+            self.sio.emit("send_encrypted", {"bundles": bundles})
+            self._append(f"[{self.username}] {text}")
         except Exception as e:
-            self._status(f"[!] Send error: {e}")
+            self._append(f"[!] Send failed: {e}")
 
-    def _on_who(self):
+    def _instant_quit(self, reason: str = "user_exit"):
+        # block for ACK so 'left' prints everywhere instantly
         try:
-            self.sio.emit("who")
-        except Exception as e:
-            self._status(f"[!] Who error: {e}")
+            _ = self.sio.call("client_quit", {"reason": reason}, timeout=2.0)
+        except Exception:
+            try: self.sio.emit("client_quit", {"reason": reason})
+            except Exception: pass
+        try: self.sio.disconnect()
+        except Exception: pass
 
     def _on_quit(self):
-        try:
-            if self.sio.connected:
-                # Emit with ACK and wait briefly so the server can broadcast immediately.
-                done = threading.Event()
-
-                def _ack(*args):
-                    # args will contain the dict {"ok": True} from server
-                    done.set()
-
-                try:
-                    self.sio.emit("client_quit", {"reason": "user_exit"}, callback=_ack)
-                    # Wait up to 1 second for ACK (usually returns in a few ms)
-                    done.wait(timeout=1.0)
-                except Exception:
-                    pass
-
-                # Now disconnect cleanly
-                try:
-                    self.sio.disconnect()
-                except Exception:
-                    pass
-
-                # Small grace to let any final packets flush
-                time.sleep(0.05)
-        finally:
-            self.root.destroy()
+        self._instant_quit("gui_quit")
+        self.root.destroy()
 
     def _on_close(self):
         self._on_quit()
 
-    # ---------- Run ----------
     def run(self):
         self.root.mainloop()
 
 
 def main():
-    # Prompt for username using Tk
-    root = tk.Tk()
-    root.withdraw()
-    username = simpledialog.askstring("Login", "Choose a username:", parent=root)
+    root = tk.Tk(); root.withdraw()
+    username = simpledialog.askstring("Login", "Choose a username:", parent=root) or "guest"
     root.destroy()
-    if not username:
-        return
-    app = GUIChatClient(username=username)
-    app.run()
+    ChatGUI(username).run()
 
 
 if __name__ == "__main__":
