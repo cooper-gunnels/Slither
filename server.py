@@ -1,4 +1,4 @@
-# server_e2ee.py — E2EE relay server with instant leave ACK + single announce
+# server.py — E2EE relay server with cid/sid mapping, reconnect, room requests
 import os
 from typing import Dict, Optional, Any, List, Set
 
@@ -11,11 +11,19 @@ load_dotenv()
 HOST = os.getenv("CHAT_HOST", "127.0.0.1")
 PORT = int(os.getenv("CHAT_PORT", "7000"))
 
+# Room model stores client_ids (cids), not sids
+# ROOMS[rid] = {"name": str, "owner_cid": str, "members": set[cid], "pending": set[cid]}
+ROOMS: Dict[str, Dict[str, Any]] = {}
+
+# Session index
+# SESS[cid] = {"sid": Optional[str], "username": str, "pubkey_pem": Optional[str], "quit": bool}
+SESS: Dict[str, Dict[str, Any]] = {}
+# Maps for quick lookup
+SID_TO_CID: Dict[str, str] = {}       # sid -> cid
+CID_TO_SID: Dict[str, str] = {}       # cid -> sid (live only)
+
 CORS = os.getenv("CORS_ORIGINS", "https://flask.cgunnels.org")
-if CORS == "*":
-    CORS_ORIGINS = "*"
-else:
-    CORS_ORIGINS = [o.strip() for o in CORS.split(",") if o.strip()]
+CORS_ORIGINS = "*" if CORS == "*" else [o.strip() for o in CORS.split(",") if o.strip()]
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = os.getenv("FLASK_SECRET", os.urandom(16).hex())
@@ -24,126 +32,320 @@ socketio = SocketIO(
     app,
     cors_allowed_origins=CORS_ORIGINS,
     async_mode="threading",
-    allow_upgrades=False,     # keep long-poll for Cloudflare/Werkzeug
-    ping_interval=8,          # a bit tighter pings
+    allow_upgrades=False,   # <-- keep upgrades off to avoid WS paths entirely
+    ping_interval=8,
     ping_timeout=8,
-    # logger=True, engineio_logger=True,
 )
 
-USERS: Dict[str, Dict[str, Optional[str]]] = {}
-LEFT_ANNOUNCED: Set[str] = set()
+# ---------- helpers ----------
 
+def _live_sid(cid: str) -> Optional[str]:
+    return CID_TO_SID.get(cid)
+
+def _username(cid: str) -> str:
+    rec = SESS.get(cid) or {}
+    return rec.get("username") or f"user_{cid[:6]}"
 
 def _user_list() -> List[Dict[str, Any]]:
-    return [
-        {"sid": sid, "username": rec.get("username") or f"user_{sid[:6]}", "pubkey_pem": rec.get("pubkey_pem")}
-        for sid, rec in USERS.items()
-    ]
+    out = []
+    for cid, rec in SESS.items():
+        out.append({
+            "sid": rec.get("sid"),               # may be None if offline
+            "cid": cid,
+            "username": rec.get("username") or f"user_{cid[:6]}",
+            "pubkey_pem": rec.get("pubkey_pem"),
+        })
+    return out
 
+def _rooms_list() -> List[Dict[str, Any]]:
+    return [{"room_id": rid, "name": r["name"]} for rid, r in ROOMS.items()]
 
-def _broadcast_user_list():
-    socketio.emit("user_list", {"users": _user_list()})
+def _push_room_user_list(rid: str):
+    r = ROOMS.get(rid)
+    if not r: return
+    payload = {
+        "room_id": rid,
+        "users": [
+            {
+                "sid": SESS[cid].get("sid"),
+                "username": _username(cid),
+            }
+            for cid in sorted(r["members"])
+        ],
+    }
+    for mcid in r["members"]:
+        t_sid = _live_sid(mcid)
+        if t_sid:
+            socketio.emit("room_user_list", payload, to=t_sid)
 
+def _close_room(rid: str, reason: str = "closed"):
+    r = ROOMS.pop(rid, None)
+    if not r:
+        return
+    payload = {"room_id": rid, "room_name": r["name"], "reason": reason}
+    for mcid in list(r["members"]):
+        msid = _live_sid(mcid)
+        if msid:
+            socketio.emit("room_closed", payload, to=msid)
+
+# ---------- routes & events ----------
 
 @app.route("/")
 def index():
     return "E2EE relay is running."
 
-
 @socketio.on("connect")
 def on_connect():
     sid = request.sid
-    username = request.args.get("username", f"user_{sid[:6]}")
-    USERS[sid] = {"username": username, "pubkey_pem": None}
-    LEFT_ANNOUNCED.discard(sid)
+    username = request.args.get("username") or f"user_{sid[:6]}"
+    client_id = request.args.get("client_id") or sid
+
+    SID_TO_CID[sid] = client_id
+
+    if client_id not in SESS:
+        SESS[client_id] = {"sid": sid, "username": username, "pubkey_pem": None, "quit": False}
+    else:
+        SESS[client_id]["sid"] = sid
+        if not SESS[client_id].get("username"):
+            SESS[client_id]["username"] = username
+
+    # >>> ADD THIS <<<
+    CID_TO_SID[client_id] = sid
 
     emit("welcome", {"sid": sid})
-    emit("user_list", {"users": _user_list()})
-
-    socketio.emit("user_joined", {"sid": sid, "username": username})
-    _broadcast_user_list()
-    print(f"[+] JOIN {username} ({sid})")
-
+    socketio.emit("rooms_list", {"rooms": _rooms_list()})
 
 @socketio.on("announce_pubkey")
 def on_announce_pubkey(data):
     sid = request.sid
-    rec = USERS.get(sid)
-    if not rec:
-        disconnect()
-        return
-    pem = data.get("pubkey_pem")
+    cid = SID_TO_CID.get(sid)
+    if not cid or cid not in SESS:
+        disconnect(); return
+    pem = (data or {}).get("pubkey_pem")
     if not pem:
-        emit("error", {"message": "Missing pubkey_pem"})
-        return
-    rec["pubkey_pem"] = pem
-    _broadcast_user_list()
-
+        emit("error", {"message": "Missing pubkey_pem"}); return
+    SESS[cid]["pubkey_pem"] = pem
 
 @socketio.on("list_users")
 def on_list_users():
-    emit("user_list", {"users": _user_list()})
+    return {"users": _user_list()}  # allow sio.call("list_users")
 
+@socketio.on("list_rooms")
+def on_list_rooms():
+    emit("rooms_list", {"rooms": _rooms_list()})
 
-@socketio.on("send_encrypted")
-def on_send_encrypted(data):
-    sid_from = request.sid
-    rec_from = USERS.get(sid_from)
-    if not rec_from:
-        emit("error", {"message": "Unknown sender"})
+@socketio.on("create_room")
+def on_create_room(data):
+    sid = request.sid
+    cid = SID_TO_CID.get(sid)
+    if not cid:
         disconnect()
         return
+    name = (data or {}).get("name") or f"room-{cid[:6]}"
+    rid = f"{name}-{cid[:6]}"
+    if rid in ROOMS:
+        emit("error", {"message": "Room already exists"})
+        return
+    ROOMS[rid] = {
+        "name": name,
+        "owner_cid": cid,
+        "members": {cid},
+        "pending": set(),
+        # "epoch": 1,  # only if you actually plan to increment/store on server
+    }
+    emit("room_created", {"room_id": rid, "name": name})
+    socketio.emit("rooms_list", {"rooms": _rooms_list()})
+    _push_room_user_list(rid)
 
-    bundles = data.get("bundles", {})
-    from_name = rec_from.get("username") or f"user_{sid_from[:6]}"
+@socketio.on("request_join")
+def on_request_join(data):
+    sid = request.sid
+    cid = SID_TO_CID.get(sid)
+    rid = (data or {}).get("room_id")
+    r = ROOMS.get(rid)
 
-    for dest_sid, bundle in bundles.items():
-        if dest_sid == sid_from or dest_sid not in USERS:
+    if not cid or not r:
+        emit("error", {"message": "No such room"}); return
+
+    # if requester is already a member (or is the owner), short-circuit
+    if cid in r["members"]:
+        emit("join_already", {"room_id": rid}); return
+    if cid == r["owner_cid"]:
+        emit("error", {"message": "Owner already in room"}); return
+
+    r["pending"].add(cid)
+    owner_sid = _live_sid(r["owner_cid"])
+    print(f"[join] requester_cid={cid} room={rid} owner_cid={r['owner_cid']} owner_sid={owner_sid}")
+
+    if owner_sid:
+        socketio.emit("join_request", {
+            "room_id": rid,
+            "room_name": r["name"],
+            "requester_cid": cid,
+            "requester_sid": _live_sid(cid),
+            "requester_username": _username(cid),
+            "requester_pubkey_pem": SESS.get(cid, {}).get("pubkey_pem")  # <-- add this
+        }, to=owner_sid)
+    emit("join_requested", {"room_id": rid})
+
+@socketio.on("decide_join")
+def on_decide_join(data):
+    owner_sid = request.sid
+    owner_cid = SID_TO_CID.get(owner_sid)
+    rid = (data or {}).get("room_id")
+    # accept either requester_cid or old requester_sid from GUI
+    target_cid = (data or {}).get("requester_cid") or (data or {}).get("requester_sid")
+
+    approve = bool((data or {}).get("approve", False))
+    r = ROOMS.get(rid)
+    if not r or r["owner_cid"] != owner_cid or target_cid not in r["pending"]:
+        emit("error", {"message": "Invalid approval"}); return
+
+    r["pending"].discard(target_cid)
+    if approve:
+        r["members"].add(target_cid)
+        t_sid = _live_sid(target_cid)
+        if t_sid:
+            socketio.emit("join_approved", {"room_id": rid, "room_name": r["name"]}, to=t_sid)
+        emit("member_added", {"room_id": rid, "member_cid": target_cid})
+        _push_room_user_list(rid)
+    else:
+        t_sid = _live_sid(target_cid)
+        if t_sid:
+            socketio.emit("join_denied", {"room_id": rid, "room_name": r["name"]}, to=t_sid)
+        emit("member_denied", {"room_id": rid, "member_cid": target_cid})
+
+
+@socketio.on("room_users")
+def on_room_users(data):
+    rid = (data or {}).get("room_id")
+    cid = SID_TO_CID.get(request.sid)
+    r = ROOMS.get(rid)
+    if not r or cid not in r["members"]:
+        emit("error", {"message": "Not a room member"}); return
+    _push_room_user_list(rid)
+
+@socketio.on("room_join_ready")
+def on_room_join_ready(data):
+    sid = request.sid
+    cid = SID_TO_CID.get(sid)
+    rid = (data or {}).get("room_id")
+    r = ROOMS.get(rid)
+    if not r or cid not in r["members"]:
+        emit("error", {"message": "Not a member"}); return
+
+    # notify current members (except the joiner)
+    for mcid in list(r["members"]):
+        if mcid == cid:
             continue
-        socketio.emit(
-            "recv_encrypted",
-            {"from_sid": sid_from, "from_username": from_name, "bundle": bundle},
-            to=dest_sid
-        )
-    emit("send_ack", {"ok": True})
+        t_sid = _live_sid(mcid)
+        if t_sid:
+            socketio.emit("room_member_joined", {
+                "room_id": rid,
+                "member_sid": sid,
+                "member_username": _username(cid),
+            }, to=t_sid)
 
+    _push_room_user_list(rid)
+
+@socketio.on("send_room")
+def on_send_room(data):
+    sid = request.sid
+    cid = SID_TO_CID.get(sid)
+    rid = (data or {}).get("room_id")
+    bundle = (data or {}).get("bundle")
+    key_epoch = (data or {}).get("key_epoch")  # <-- grab it
+    r = ROOMS.get(rid)
+    if not r or not bundle or cid not in r["members"]:
+        emit("error", {"message": "Invalid room message"})
+        return
+
+    from_name = _username(cid)
+    delivered = 0
+    for mcid in r["members"]:
+        if mcid == cid:
+            continue
+        t_sid = _live_sid(mcid)
+        if not t_sid:
+            continue
+        socketio.emit("recv_room", {
+            "room_id": rid,
+            "from_sid": sid,
+            "from_username": from_name,
+            "bundle": bundle,
+            "key_epoch": key_epoch,   # <-- forward it
+        }, to=t_sid)
+        delivered += 1
+    emit("send_ack", {"ok": True, "delivered": delivered})
+
+@socketio.on("room_epoch_bump")
+def on_room_epoch_bump(data):
+    sid = request.sid
+    owner_cid = SID_TO_CID.get(sid)
+    rid = (data or {}).get("room_id")
+    r = ROOMS.get(rid)
+    if not r or r["owner_cid"] != owner_cid:
+        emit("error", {"message": "Only owner can bump epoch"}); return
+
+    # We don't store epoch server-side; just notify members that a bump happened.
+    for mcid in r["members"]:
+        msid = _live_sid(mcid)
+        if msid:
+            socketio.emit("room_epoch_changed", {
+                "room_id": rid,
+                # purely informational; the real epoch each client uses is carried with messages/keys
+            }, to=msid)
+
+@socketio.on("room_key_push")
+def on_room_key_push(data):
+    sid = request.sid
+    owner_cid = SID_TO_CID.get(sid)
+    rid = (data or {}).get("room_id")
+    dest_cid = (data or {}).get("dest_cid") or (data or {}).get("dest_sid")
+    bundle = (data or {}).get("bundle")
+    key_epoch = (data or {}).get("key_epoch")  # <-- new
+    r = ROOMS.get(rid)
+
+    if not r or owner_cid != r["owner_cid"] or not bundle or not dest_cid or dest_cid not in r["members"]:
+        emit("error", {"message": "Invalid key push"})
+        return
+
+    t_sid = _live_sid(dest_cid)
+    if t_sid:
+        socketio.emit("room_key_share", {
+            "from_sid": sid,
+            "room_id": rid,
+            "room_name": r["name"],
+            "bundle": bundle,
+            "key_epoch": key_epoch,  # <-- forward it
+        }, to=t_sid)
+    emit("send_ack", {"ok": True})
 
 @socketio.on("client_quit")
 def on_client_quit(data):
-    """Client-initiated quit: announce immediately, ACK, then we drop them."""
     sid = request.sid
-    rec = USERS.get(sid)
-    if not rec:
-        # return an ACK anyway so client can proceed
+    cid = SID_TO_CID.get(sid)
+    if not cid:
         return {"ok": True}
-    username = rec.get("username") or f"user_{sid[:6]}"
-    print(f"[x] QUIT {username} ({sid})")
 
-    # Announce immediately (once)
-    if sid not in LEFT_ANNOUNCED:
-        socketio.emit("user_left", {"sid": sid, "username": username})
-        LEFT_ANNOUNCED.add(sid)
+    rec = SESS.get(cid)
+    if rec:
+        rec["quit"] = True
+        rec["sid"] = None
 
-    USERS.pop(sid, None)
-    _broadcast_user_list()
+    SID_TO_CID.pop(sid, None)
+    CID_TO_SID.pop(cid, None)  # keep
 
-    # Returning a value sends an ACK to the client (python-socketio feature)
+    # ... rest unchanged
     return {"ok": True}
-
 
 @socketio.on("disconnect")
 def on_disconnect():
     sid = request.sid
-    rec = USERS.pop(sid, None)
-    if rec:
-        username = rec.get("username") or f"user_{sid[:6]}"
-        if sid not in LEFT_ANNOUNCED:
-            socketio.emit("user_left", {"sid": sid, "username": username})
-            LEFT_ANNOUNCED.add(sid)
-        print(f"[-] LEAVE {username} ({sid})")
-        _broadcast_user_list()
-    LEFT_ANNOUNCED.discard(sid)
-
+    cid = SID_TO_CID.pop(sid, None)
+    if cid and cid in SESS:
+        SESS[cid]["sid"] = None
+        CID_TO_SID.pop(cid, None)  # >>> ADD THIS <<<
 
 if __name__ == "__main__":
     print(f"Starting E2EE relay on {HOST}:{PORT} …")

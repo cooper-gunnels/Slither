@@ -1,3 +1,9 @@
+slither_v6
+    Added Key refresh (2min intervals)
+    Implemented controlled key distrobution using Rooms
+    Requests for room keys and approval
+    Prevented key distrobution before approval
+    Improved Join/Leave response time/accuracy
 slither_v5
     Implemented full e2e encryption, server only sees/recieves ciphertext.
 slither_v4
