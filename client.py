@@ -1,26 +1,22 @@
-# gui_client.py — Tk GUI client with requests panel, cid reconnect, per-room key epochs & rotation
+# gui_client.py — Tk GUI client with Requests panel, no startup prompt, cid reconnect
 import urllib.parse
 import tkinter as tk
 import os
 import re
 import uuid
-import time
 import pathlib
 from tkinter import ttk, messagebox, simpledialog
 from typing import Optional, Dict, Any
-
 import socketio
-
 from crypto_utils import (
     generate_ec_keypair, serialize_public_key_pem, load_public_key_pem,
     derive_shared_key, aesgcm_encrypt, aesgcm_decrypt, CipherBundle
 )
-
 CID_ENV = os.getenv("E2EE_CID")
 SERVER_URL = "https://flask.cgunnels.org"
 AAD_COMPAT = b"chat"
-USE_SALT = True
-KEY_ROTATE_SECS = 120
+USE_SALT = False
+AUTO_REFRESH_SECS = 5
 
 def _slug(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", (s or "").lower()) or "user"
@@ -36,6 +32,8 @@ def _load_or_create_client_id(username: Optional[str] = None) -> str:
     """
     if CID_ENV:
         return CID_ENV
+
+    # per-username file (prevents two local GUIs sharing one cid)
     if username:
         p = pathlib.Path.home() / f".e2ee_chat_client_id_{_slug(username)}"
         try:
@@ -46,6 +44,8 @@ def _load_or_create_client_id(username: Optional[str] = None) -> str:
             return cid
         except Exception:
             pass
+
+    # legacy single file (kept for backward compatibility)
     legacy = pathlib.Path.home() / ".e2ee_chat_client_id"
     try:
         if legacy.exists():
@@ -62,10 +62,6 @@ def _salt_from_pubkeys(pem_a: str, pem_b: str) -> bytes:
 
 class ChatGUI:
     def __init__(self, username: str):
-        # epoch/key tracking per room
-        self.room_keys_by_epoch: Dict[str, Dict[int, bytes]] = {}  # rid -> {epoch: key}
-        self.room_epoch: Dict[str, int] = {}                       # rid -> current epoch
-
         self.username = username
         self.self_sid: Optional[str] = None
         self.client_id = _load_or_create_client_id(self.username)
@@ -74,17 +70,20 @@ class ChatGUI:
         self.pub_pem = serialize_public_key_pem(self.priv.public_key())
 
         # state before handlers
+        self.active_room_owner_cid: Optional[str] = None
         self.rooms: Dict[str, Dict[str, Any]] = {}    # rid -> {"name": str}
         self.active_room_id: Optional[str] = None
-        self.room_keys: Dict[str, bytes] = {}         # rid -> current AES key
+        self.room_keys: Dict[str, bytes] = {}         # rid -> AES key
         self.room_members: Dict[str, Dict[str, str]] = {}  # rid -> {sid: username}
         self.pending_requests: list[dict[str, str]] = []
         self._prev_members: Dict[str, set[str]] = {}      # rid -> set(sid)
         self._sid_name_cache: Dict[str, str] = {}         # sid -> last known username
         self._recent_anns: Dict[tuple, float] = {}        # (kind, rid, sid) -> ts
         self._ANN_TTL = 3.0                               # seconds to suppress dupes
+
         # directory cache of peers (by cid)
         self.peers: Dict[str, Dict[str, Optional[str]]] = {}  # {"username","pubkey_pem","sid","key"}
+        self.room_owner: Dict[str, str] = {}
 
         self.sio = socketio.Client(
             reconnection=True,
@@ -94,15 +93,15 @@ class ChatGUI:
         )
 
         self.root = tk.Tk()
-        self.root.title("Encrypted Chat (E2EE)")
+        self.root.title("Slither")
         self.root.geometry("980x600")
-        self.root.protocol("WM_DELETE_WINDOW", self._on_quit)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self._build_widgets()
         self._register_handlers()
         self._connect()
-        self._schedule_auto_refresh()
-
+        self._start_auto_refresh()
+        
     # ---------- UI ----------
     def _build_widgets(self):
         top = ttk.Frame(self.root, padding=8); top.pack(side=tk.TOP, fill=tk.X)
@@ -110,7 +109,7 @@ class ChatGUI:
         self.lbl_room_top.pack(side=tk.LEFT)
         self.lbl_status = ttk.Label(top, text="Not connected")
         self.lbl_status.pack(side=tk.RIGHT)
-
+ 
         center = ttk.Frame(self.root, padding=8)
         center.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
         center.grid_columnconfigure(0, weight=1)
@@ -138,6 +137,13 @@ class ChatGUI:
         self.part_list = tk.Listbox(sidebar, height=10, width=22)
         self.part_list.pack(fill=tk.X)
 
+        # Kick button (owner only; validated in handler)
+        kick_frame = ttk.Frame(sidebar)
+        kick_frame.pack(fill=tk.X, pady=(4, 4))
+        self.btn_kick = ttk.Button(kick_frame, text="Kick Selected",
+            command=self._kick_selected_member)
+        self.btn_kick.pack(fill=tk.X)
+
         # Rooms
         ttk.Label(sidebar, text="Rooms").pack(anchor="w", pady=(8,0))
         self.rooms_list = tk.Listbox(sidebar, height=8, width=22)
@@ -146,15 +152,20 @@ class ChatGUI:
         ttk.Button(btns, text="Create", command=self._create_room).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=2)
         ttk.Button(btns, text="Join", command=self._join_selected_room).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=2)
 
-        # Pending join requests
+        # --- Pending join requests panel ---
         ttk.Label(sidebar, text="Pending Requests").pack(anchor="w", pady=(8,0))
         pending_frame = ttk.Frame(sidebar); pending_frame.pack(fill=tk.X)
         self.pending_list = tk.Listbox(pending_frame, height=8, width=18)
         self.pending_list.pack(fill=tk.X)
-        pbtns = ttk.Frame(sidebar); pbtns.pack(fill=tk.X, pady=4)
-        ttk.Button(pbtns, text="Approve", command=self._approve_selected).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=2)
-        ttk.Button(pbtns, text="Deny",    command=self._deny_selected).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=2)
 
+        pbtns = ttk.Frame(sidebar); pbtns.pack(fill=tk.X, pady=4)
+        
+        # Store Approve and Deny buttons and Pack
+        self.btn_approve = ttk.Button(pbtns, text="Approve", command=self._approve_selected)
+        self.btn_deny = ttk.Button(pbtns, text="Deny",    command=self._deny_selected)
+        self.btn_approve.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=2) 
+        self.btn_deny.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=2)    
+        
         # Bottom: input
         bottom = ttk.Frame(self.root, padding=8); bottom.pack(side=tk.BOTTOM, fill=tk.X)
         self.me_label = ttk.Label(bottom, text=f"{self.username}:"); self.me_label.pack(side=tk.LEFT)
@@ -162,6 +173,98 @@ class ChatGUI:
         self.entry.bind("<Return>", self._on_send)
         ttk.Button(bottom, text="Send", command=self._on_send).pack(side=tk.LEFT, padx=4)
         ttk.Button(bottom, text="Quit", command=self._on_quit).pack(side=tk.LEFT)
+
+        # Initialize buttons as disabled on UI start
+        self._update_owner_controls(is_owner=False)
+
+    def _update_owner_controls(self, is_owner: bool):
+        """Sets the state of owner-only controls (Kick, Approve, Deny)."""
+        new_state = tk.NORMAL if is_owner else tk.DISABLED
+        
+        # 1. Kick Button
+        if hasattr(self, 'btn_kick'):
+            self.btn_kick['state'] = new_state
+            
+        # 2. Approve Button
+        if hasattr(self, 'btn_approve'):
+            self.btn_approve['state'] = new_state
+            
+        # 3. Deny Button
+        if hasattr(self, 'btn_deny'):
+            self.btn_deny['state'] = new_state
+
+    def _start_auto_refresh(self):
+        self.root.after(int(AUTO_REFRESH_SECS * 1000), self._refresh_tick)
+
+    def _refresh_tick(self):
+        if self.sio.connected:
+            try:
+                self.sio.emit("list_users")   # refresh directory (pubkeys/users)
+                self.sio.emit("list_rooms")   # refresh rooms
+            except Exception:
+                pass
+            if self.active_room_id:
+                try:
+                    self.sio.emit("room_users", {"room_id": self.active_room_id})  # refresh participants
+                except Exception:
+                    pass
+        self._start_auto_refresh()
+
+    def _rotate_room_key(self, rid: str):
+            """
+            Generates a new random AES key for the room and distributes it
+            to all current members (excluding self).
+            """
+            # 1. Generate new 32-byte AES Key
+            new_key = os.urandom(32)
+            self.room_keys[rid] = new_key
+            self._append(f"[i] Rotating security key for room...")
+
+            # 2. Get the list of CURRENT members (kicked user is already gone from this list)
+            members = self.room_members.get(rid, {})
+
+            # 3. Distribute to each member
+            for sid, uname in members.items():
+                if sid == self.self_sid: 
+                    continue # Skip self
+
+                # We need the member's CID to find their Public Key
+                target_cid = None
+                target_pub_pem = None
+
+                # Look up in our local peer directory
+                for c, p in self.peers.items():
+                    if p.get("sid") == sid:
+                        target_cid = c
+                        target_pub_pem = p.get("pubkey_pem")
+                        break
+                
+                # If we can't find their key, we can't send them the new room key
+                if not target_cid or not target_pub_pem:
+                    self._append(f"[!] Warning: Could not find public key for {uname}. They will not receive the new key.")
+                    continue
+
+                try:
+                    # 4. Encrypt the NEW room key using ECDH + AES-GCM
+                    peer_pub = load_public_key_pem(target_pub_pem)
+                    salt = _salt_from_pubkeys(self.pub_pem, target_pub_pem) if USE_SALT else None
+                    
+                    # Derive temporary shared secret for transport
+                    ecdh_secret = derive_shared_key(self.priv, peer_pub, salt=salt)
+                    
+                    # Encrypt the room key
+                    bundle = aesgcm_encrypt(ecdh_secret, new_key, aad=AAD_COMPAT)
+
+                    # 5. Send to server
+                    self.sio.emit("room_key_push", {
+                        "room_id": rid, 
+                        "dest_cid": target_cid, 
+                        "bundle": bundle.__dict__
+                    })
+                except Exception as e:
+                    self._append(f"[!] Failed to rotate key for {uname}: {e}")
+            
+            self._append("[i] Room key rotation complete.")
 
     def _approve_selected(self):
         sel = self.pending_list.curselection()
@@ -173,85 +276,21 @@ class ChatGUI:
         self.pending_list.delete(idx)
         self._decide_join(req["room_id"], req["requester_cid"], True)
 
-    def _maybe_announce(self, kind: str, rid: str, sid: str, uname: str):
-        """kind in {'join','leave'}; suppress dupes briefly."""
-        now = time.time()
-        key = (kind, rid, sid)
-        last = self._recent_anns.get(key, 0.0)
-        if now - last < self._ANN_TTL:
-            return
-        self._recent_anns[key] = now
-        if rid == self.active_room_id and sid != self.self_sid:
-            if kind == "join":
-                self._append(f"[i] {uname} joined the room.")
-            else:
-                self._append(f"[i] {uname} left the room.")
-
-    def _schedule_auto_refresh(self):
-        """Automatically refresh participants and room list every 5 seconds."""
-        def _tick():
-            if self.sio.connected:
-                # refresh active room's participants
-                if self.active_room_id:
-                    try:
-                        self.sio.emit("room_users", {"room_id": self.active_room_id})
-                    except Exception:
-                        pass
-                # refresh global room list
-                try:
-                    self.sio.emit("list_rooms")
-                except Exception:
-                    pass
-            # schedule again in 5000 ms (5 seconds)
-            self.root.after(5000, _tick)
-
-        self.root.after(5000, _tick)
-
-    def _deny_selected(self):
-        sel = self.pending_list.curselection()
-        if not sel:
-            messagebox.showinfo("Deny", "Select a request first.", parent=self.root)
-            return
-        idx = sel[0]
-        req = self.pending_requests.pop(idx)
-        self.pending_list.delete(idx)
-        self._decide_join(req["room_id"], req["requester_cid"], False)
-
     def _decide_join(self, rid: str, requester_cid: str, approve: bool):
         try:
             self.sio.emit("decide_join", {
-                "room_id": rid,
-                "requester_cid": requester_cid,
+                "room_id": rid, 
+                "requester_cid": requester_cid,   # << key matches server
                 "approve": approve
             })
         except Exception:
             pass
 
-    def _set_room_key(self, rid: str, epoch: int, key: bytes):
-        self.room_keys_by_epoch.setdefault(rid, {})[epoch] = key
-        self.room_keys[rid] = key
-        self.room_epoch[rid] = max(self.room_epoch.get(rid, 0), epoch)
-
-    def _get_room_key(self, rid: str, epoch: Optional[int]):
-        if epoch is None:
-            return self.room_keys.get(rid)
-        d = self.room_keys_by_epoch.get(rid, {})
-        return d.get(epoch) or self.room_keys.get(rid)
-
-    def _prune_room_epochs(self, rid: str, keep: int = 2):
-        d = self.room_keys_by_epoch.get(rid, {})
-        if len(d) <= keep:
-            return
-        for e in sorted(d.keys())[:-keep]:
-            d.pop(e, None)
-
     def _share_room_key_with(self, rid: str, dest_cid: str):
         key = self.room_keys.get(rid) or os.urandom(32)
         self.room_keys[rid] = key
-        try:
-            self.sio.emit("announce_pubkey", {"pubkey_pem": self.pub_pem})
-        except Exception:
-            pass
+        try: self.sio.emit("announce_pubkey", {"pubkey_pem": self.pub_pem})
+        except Exception: pass
 
         pem = (self.peers.get(dest_cid) or {}).get("pubkey_pem")
         if not pem:
@@ -281,10 +320,78 @@ class ChatGUI:
             salt = _salt_from_pubkeys(self.pub_pem, pem) if USE_SALT else None
             ecdh = derive_shared_key(self.priv, peer_pub, salt=salt)
             b = aesgcm_encrypt(ecdh, key, aad=AAD_COMPAT)
-            self.sio.emit("room_key_push", {"room_id": rid, "dest_cid": dest_cid, "bundle": b.__dict__, "key_epoch": int(self.room_epoch.get(rid, 1))})
+            self.sio.emit("room_key_push", {"room_id": rid, "dest_cid": dest_cid, "bundle": b.__dict__})
             self._append("[i] Room key shared.")
         except Exception as e:
             self._append(f"[!] Failed to send room key: {e}")
+
+
+    def _deny_selected(self):
+        sel = self.pending_list.curselection()
+        if not sel: 
+            messagebox.showinfo("Deny", "Select a request first.", parent=self.root); 
+            return
+        idx = sel[0]
+        req = self.pending_requests.pop(idx)
+        self.pending_list.delete(idx)
+        self._decide_join(req["room_id"], req["requester_cid"], False)
+
+    def _show_pending(self):
+        if not self.pending_requests:
+            messagebox.showinfo("Pending", "No pending requests.", parent=self.root); 
+        else:
+            self.pending_list.focus_set()
+
+    def _kick_selected_member(self):
+        """Owner-only: kick the selected participant from the active room."""
+        rid = self.active_room_id
+        if not rid:
+            messagebox.showinfo("Kick", "You must be in a room first.", parent=self.root)
+            return
+
+        owner_cid = self.room_owner.get(rid)
+        if owner_cid and owner_cid != self.client_id:
+            messagebox.showinfo("Kick", "Only the room owner can kick members.", parent=self.root)
+            return
+
+        members = self.room_members.get(rid, {})
+        if not members:
+            messagebox.showinfo("Kick", "No participants to kick.", parent=self.root)
+            return
+
+        sel = self.part_list.curselection()
+        if not sel:
+            messagebox.showinfo("Kick", "Select a participant to kick.", parent=self.root)
+            return
+
+        # map selected index in the listbox to a SID from members
+        idx = sel[0]
+        sids = list(members.keys())
+        if idx >= len(sids):
+            return
+
+        target_sid = sids[idx]
+        target_name = members.get(target_sid, "user")
+
+        if target_sid == self.self_sid:
+            messagebox.showinfo("Kick", "Use Quit to leave the room yourself.", parent=self.root)
+            return
+
+        if not messagebox.askyesno(
+            "Kick",
+            f"Remove {target_name} from this room and rotate the key?",
+            parent=self.root,
+        ):
+            return
+
+        try:
+            # Let the server resolve SID -> CID and handle the rest
+            self.sio.emit("kick_member", {
+                "room_id": rid,
+                "target_sid": target_sid,
+            })
+        except Exception as e:
+            self._append(f"[!] Failed to send kick request: {e}")
 
     def _refresh_members(self):
         rid = self.active_room_id
@@ -303,76 +410,19 @@ class ChatGUI:
             self.part_list.insert(tk.END, uname + (" (you)" if sid == self.self_sid else ""))
 
     def _render_requests(self):
-        # rebuild listbox from self.pending_requests (list of dicts)
-        self.pending_list.delete(0, tk.END)
-        for req in self.pending_requests:
+        # Show "roomname — requester (cid[:6])"
+        self.req_list.delete(0, tk.END)
+        for key, req in self.pending_requests.items():
             rn = self.rooms.get(req["room_id"], {}).get("name", req["room_id"][:6])
             label = f"{rn} — {req['requester_username']} [{req['requester_cid'][:6]}]"
-            self.pending_list.insert(tk.END, label)
+            self.req_list.insert(tk.END, label)
 
     def _reset_to_lobby(self, msg: Optional[str] = None):
         self.active_room_id = None
-        self.lbl_room_top.config(text="Room: (none)")
+        self.lbl_room_top.config(text="Room: No room selected ")
         self.part_list.delete(0, tk.END)
         if msg:
             self._append(msg)
-
-    def _schedule_room_rotation(self, rid: str):
-        def _tick():
-            if rid in self.rooms:
-                self._rotate_room_key(rid)
-                self.root.after(KEY_ROTATE_SECS * 1000, _tick)
-        self.root.after(KEY_ROTATE_SECS * 1000, _tick)
-
-    def _rotate_room_key(self, rid: str):
-        # notify members (server doesn't store epoch)
-        try:
-            self.sio.emit("room_epoch_bump", {"room_id": rid})
-        except Exception:
-            pass
-
-        # derive and record a new epoch + key
-        new_key = os.urandom(32)
-        epoch = int(self.room_epoch.get(rid, 1)) + 1
-        self.room_epoch[rid] = epoch
-        self._set_room_key(rid, epoch, new_key)
-        self._prune_room_epochs(rid, keep=2)
-        self._share_room_key_with_epoch(rid, epoch)
-
-    def _share_room_key_with_epoch(self, rid: str, epoch: int):
-        key = self._get_room_key(rid, epoch)
-        if not key:
-            return
-
-        try:
-            self.sio.emit("announce_pubkey", {"pubkey_pem": self.pub_pem})
-        except Exception:
-            pass
-
-        member_sids = set(self.room_members.get(rid, {}).keys())
-        member_cids = [cid for cid, rec in self.peers.items() if rec.get("sid") in member_sids]
-
-        for dest_cid in member_cids:
-            if dest_cid == getattr(self, "client_id", None):
-                continue
-            pem = (self.peers.get(dest_cid) or {}).get("pubkey_pem")
-            if not pem:
-                continue
-            try:
-                peer_pub = load_public_key_pem(pem)
-                salt = _salt_from_pubkeys(self.pub_pem, pem) if USE_SALT else None
-                ecdh = derive_shared_key(self.priv, peer_pub, salt=salt)
-                b = aesgcm_encrypt(ecdh, key, aad=AAD_COMPAT)
-                self.sio.emit("room_key_push", {
-                    "room_id": rid,
-                    "dest_cid": dest_cid,
-                    "bundle": b.__dict__,
-                    "key_epoch": epoch,
-                })
-            except Exception:
-                continue
-
-        self._append(f"[i] Rotated room key (epoch {epoch}).")
 
     # ---------- socket handlers ----------
     def _register_handlers(self):
@@ -396,38 +446,31 @@ class ChatGUI:
             if rid and mcid:
                 self._share_room_key_with(rid, mcid)
 
-        @self.sio.on("room_epoch_changed")
-        def _room_epoch_changed(data):
-            # server doesn't include epoch number; clients manage it locally
-            rid = data.get("room_id")
-            if rid:
-                # optionally log/visual hint could be added
-                pass
-
         @self.sio.on("recv_room")
         def _recv_room(data):
             rid = data.get("room_id")
             bundle = data.get("bundle", {})
             from_name = data.get("from_username", "user")
-            msg_epoch = data.get("key_epoch")  # may be None if sender didn't include
+
             if not rid or not bundle:
-                self._append("[!] Invalid room message"); return
-
-            rk = self._get_room_key(rid, msg_epoch)
-            if not rk:
-                self._append(f"[!] Missing key for epoch {msg_epoch}; cannot decrypt.")
+                self._append("[!] Invalid room message")
                 return
-
+            rk = self.room_keys.get(rid)
+            if not rk:
+                self._append("[!] Missing room key for this room; cannot decrypt.")
+                return
             try:
                 pt = aesgcm_decrypt(rk, CipherBundle(**bundle), aad=AAD_COMPAT)
                 text = pt.decode("utf-8", "replace")
+                # only show in current room; you could also queue per-room if you add tabs
                 if rid == self.active_room_id:
                     self._append(f"[{from_name}] {text}")
             except Exception as e:
-                self._append(f"[!] Failed to decrypt (epoch {msg_epoch}): {e}")
+                self._append(f"[!] Failed to decrypt room message: {e}")
 
         @self.sio.on("user_list")
         def _user_list(data):
+            # Cache directory (cid/sid/username/pubkey)
             self.peers.clear()
             for u in data.get("users", []):
                 cid = u.get("cid")
@@ -451,13 +494,16 @@ class ChatGUI:
             rid = data["room_id"]; nm = data["name"]
             self.rooms[rid] = {"name": nm}
             if rid not in self.room_keys:
-                k = os.urandom(32)
-                self._set_room_key(rid, 1, k)  # initial epoch 1
+                self.room_keys[rid] = os.urandom(32)
             self.active_room_id = rid
             self.lbl_room_top.config(text=f"Room: {nm}")
+            self.part_list.delete(0, tk.END)
             self.sio.emit("room_users", {"room_id": rid})
             self._append(f"[i] Created room '{nm}'. You are owner.")
-            self._schedule_room_rotation(rid)
+            self.room_owner[rid] = self.client_id
+            self.active_room_owner_cid = self.client_id
+            self._update_owner_controls(is_owner=True)    
+
 
         @self.sio.on("join_requested")
         def _join_requested(_):
@@ -467,10 +513,10 @@ class ChatGUI:
         def _join_request(data):
             rid = data["room_id"]; nm = data["room_name"]
             rcid = data["requester_cid"]; rname = data["requester_username"]
-            # cache requester's pubkey if provided
+            # fast-path: cache pubkey if server included it
             rpub = data.get("requester_pubkey_pem")
-            if rcid:
-                self.peers.setdefault(rcid, {})["pubkey_pem"] = rpub
+            self.peers.setdefault(rcid, {})["pubkey_pem"] = rpub
+
             item = {"room_id": rid, "room_name": nm, "requester_cid": rcid, "requester_username": rname}
             self.pending_requests.append(item)
             self.pending_list.insert(tk.END, f"{rname} → {nm} [{rid[:6]}]")
@@ -478,18 +524,56 @@ class ChatGUI:
 
         @self.sio.on("join_approved")
         def _join_approved(data):
-            nm = data.get("room_name", "room")
+            rid = data["room_id"]; nm = data["room_name"]
             self._append(f"[i] Approved for room '{nm}'. Waiting for key…")
 
         @self.sio.on("join_denied")
         def _join_denied(data):
             self._append(f"[i] Join denied for room '{data.get('room_name','room')}'.")
 
+        @self.sio.on("kicked")
+        def _kicked(data):
+            rid = data.get("room_id")
+            room_name = data.get("room_name", "(room)")
+            reason = data.get("reason", "Removed from room")
+
+            # Clean local state for this room
+            if rid:
+                self.room_keys.pop(rid, None)
+                self.room_members.pop(rid, None)
+                self.room_owner.pop(rid, None)
+
+            if self.active_room_id == rid:
+                self._reset_to_lobby(f"[i] You were removed from '{room_name}': {reason}")
+            else:
+                self._append(f"[i] You were removed from '{room_name}': {reason}")
+
+        @self.sio.on("member_kicked")
+        def _member_kicked(data):
+            rid = data.get("room_id")
+            kicked_name = data.get("target_username", "user")
+
+            if not rid:
+                return
+
+            if rid == self.active_room_id:
+                self._append(f"[i] Kicked {kicked_name}. Rotating room key for remaining members…")
+                # Refresh local membership view
+                self._refresh_members()
+                # Rotate key & re-share with current members
+                self._rotate_room_key(rid)
+            else:
+                self._append(f"[i] Kicked {kicked_name} from room [{rid[:6]}].")
+
         @self.sio.on("room_user_list")
         def _room_user_list(data):
             rid = data.get("room_id")
             if not rid:
                 return
+
+            owner_cid = data.get("owner_cid")
+            if owner_cid:
+                self.room_owner[rid] = owner_cid  # <--- ADD THIS
 
             members: Dict[str, str] = {}
             for u in data.get("users", []):
@@ -498,24 +582,13 @@ class ChatGUI:
                 if sid:
                     members[sid] = uname
                     self._sid_name_cache[sid] = uname
-
             self.room_members[rid] = members
-
-            old = self._prev_members.get(rid, set())
-            new = set(members.keys())
-            added = new - old
-            removed = old - new
-
             if rid == self.active_room_id:
+                if owner_cid:
+                    self.active_room_owner_cid = owner_cid
                 self._render_participants(members)
-                for sid in added:
-                    if sid:
-                        self._maybe_announce("join", rid, sid, members.get(sid, "user"))
-                for sid in removed:
-                    if sid:
-                        self._maybe_announce("leave", rid, sid, self._sid_name_cache.get(sid, "user"))
-
-            self._prev_members[rid] = new
+                is_owner = (owner_cid == self.client_id)
+                self._update_owner_controls(is_owner)
 
         @self.sio.on("room_member_joined")
         def _room_member_joined(data):
@@ -525,12 +598,10 @@ class ChatGUI:
             if not rid or not sid:
                 return
             self.room_members.setdefault(rid, {})[sid] = uname
-            self._sid_name_cache[sid] = uname
             if rid == self.active_room_id:
                 self._render_participants(self.room_members[rid])
-            # Instant announcement; diff handler still acts as fallback
-            self._maybe_announce("join", rid, sid, uname)
-
+                # NEW: show a system line to the host/participants
+                self._append(f"[i] {uname} joined the room.")
 
         @self.sio.on("room_member_left")
         def _room_member_left(data):
@@ -539,15 +610,14 @@ class ChatGUI:
             uname = data.get("member_username", "user")
             if not rid or not sid:
                 return
+
+            # Update participant list
             self.room_members.setdefault(rid, {}).pop(sid, None)
-            # grab last known name even if payload name is missing
-            if not uname:
-                uname = self._sid_name_cache.get(sid, "user")
-            self._sid_name_cache.pop(sid, None)
             if rid == self.active_room_id:
                 self._render_participants(self.room_members[rid])
-            # Instant announcement; diff handler still acts as fallback
-            self._maybe_announce("leave", rid, sid, uname)
+                # >>> Make sure this line exists <<<
+                self._append(f"[i] {uname} left the room.")
+
         @self.sio.on("room_closed")
         def _room_closed(data):
             rid = data.get("room_id")
@@ -556,22 +626,30 @@ class ChatGUI:
                 self.room_keys.pop(rid, None)
                 self.room_members.pop(rid, None)
                 self._reset_to_lobby(f"[i] Host left. Room '{rn}' has ended.")
+                self.active_room_id = None
+                self.active_room_owner_cid = None
+                self.lbl_room_top.config(text="Room: (none)")
+                self._update_owner_controls(is_owner=False)
 
         @self.sio.on("room_key_share")
         def _room_key_share(data):
             rid = data.get("room_id")
             room_name = data.get("room_name") or self.rooms.get(rid, {}).get("name", rid[:6])
             bundle = data.get("bundle", {})
-            epoch = int(data.get("key_epoch", 1))
             if not rid or not bundle:
                 self._append("[!] Invalid room key share"); return
             try:
                 owner_sid = data.get("from_sid")
-                pem = data.get("owner_pubkey_pem")
+                pem = data.get("owner_pubkey_pem")  # <-- fast path from server
+
+                # fallback: look up by sid in our local directory
                 if not pem:
                     for rec in self.peers.values():
                         if rec.get("sid") == owner_sid:
-                            pem = rec.get("pubkey_pem"); break
+                            pem = rec.get("pubkey_pem")
+                            break
+
+                # last resort: synchronously fetch fresh directory (requires server change in step 2)
                 if not pem:
                     try:
                         resp = self.sio.call("list_users", timeout=2.0)
@@ -586,14 +664,17 @@ class ChatGUI:
                                         "sid": u.get("sid"),
                                         "key": None
                                     }
+                            # try again by sid
                             for rec in self.peers.values():
                                 if rec.get("sid") == owner_sid:
-                                    pem = rec.get("pubkey_pem"); break
+                                    pem = rec.get("pubkey_pem")
+                                    break
                     except Exception:
                         pem = None
 
                 if not pem:
-                    self._append("[!] No owner pubkey for key-share."); return
+                    self._append("[!] No owner pubkey for key-share.")
+                    return
 
                 owner_pub = load_public_key_pem(pem)
                 salt = _salt_from_pubkeys(self.pub_pem, pem) if USE_SALT else None
@@ -601,8 +682,7 @@ class ChatGUI:
                 raw = aesgcm_decrypt(k_owner, CipherBundle(**bundle), aad=AAD_COMPAT)
                 if len(raw) != 32:
                     self._append("[!] Bad room key size."); return
-                self._set_room_key(rid, epoch, raw)
-                self._prune_room_epochs(rid, keep=2)
+
                 self.room_keys[rid] = raw
                 self.active_room_id = rid
                 self.lbl_room_top.config(text=f"Room: {room_name}")
@@ -611,6 +691,16 @@ class ChatGUI:
                 self._append(f"[i] Joined room '{room_name}'")
             except Exception as e:
                 self._append(f"[!] Failed to unwrap room key: {e}")
+        @self.sio.on("room_member_left")
+        def _room_member_left(data):
+            rid = data.get("room_id"); sid = data.get("member_sid")
+            uname = data.get("member_username", "user")
+            if not rid or not sid:
+                return
+            self.room_members.setdefault(rid, {}).pop(sid, None)
+            if rid == self.active_room_id:
+                self._render_participants(self.room_members[rid])
+                self._append(f"[i] {uname} left the room.")  # <— add this line
 
         @self.sio.event
         def disconnect():
@@ -625,30 +715,19 @@ class ChatGUI:
                 f"{'&' if '?' in SERVER_URL else '?'}username={urllib.parse.quote(self.username)}"
                 f"&client_id={urllib.parse.quote(self.client_id)}"
             )
-            # Prefer websocket; fall back to polling
-            self.sio.connect(
-                url,
-                transports=["websocket", "polling"],
-                headers={},
-                auth=None,
-                socketio_path="socket.io",
-            )
+            self.sio.connect(url, transports=["polling"], headers={}, auth=None, socketio_path="socket.io")
         except Exception as e:
             messagebox.showerror("Connect", f"Failed to connect: {e}", parent=self.root)
 
     def _ask_user_list(self):
         if self.sio.connected:
-            try:
-                self.sio.emit("list_users")
-            except Exception:
-                pass
+            try: self.sio.emit("list_users")
+            except Exception: pass
 
     def _ask_rooms_list(self):
         if self.sio.connected:
-            try:
-                self.sio.emit("list_rooms")
-            except Exception:
-                pass
+            try: self.sio.emit("list_rooms")
+            except Exception: pass
 
     def _on_send(self, event=None):
         text = self.entry.get().strip()
@@ -656,17 +735,11 @@ class ChatGUI:
             return
         self.entry.delete(0, tk.END)
 
-        rid = self.active_room_id
-        if rid and rid in self.room_keys:
-            rk = self.room_keys[rid]
-            epoch = int(self.room_epoch.get(rid, 1))
+        if self.active_room_id and self.active_room_id in self.room_keys:
+            rk = self.room_keys[self.active_room_id]
             b = aesgcm_encrypt(rk, text.encode("utf-8"), aad=AAD_COMPAT)
             try:
-                ack = self.sio.call(
-                    "send_room",
-                    {"room_id": rid, "bundle": b.__dict__, "key_epoch": epoch},
-                    timeout=3.0,
-                )
+                ack = self.sio.call("send_room", {"room_id": self.active_room_id, "bundle": b.__dict__}, timeout=3.0)
                 self._append(f"[{self.username}] {text}")
                 if isinstance(ack, dict) and ack.get("ok") and ack.get("delivered", 0) == 0:
                     self._append("[i] No other chat participants in this room.")
@@ -677,17 +750,14 @@ class ChatGUI:
         self._append("[i] Select or create a room first (no DM broadcast).")
 
     def _on_quit(self):
+        # Tell server we truly left so it doesn't keep us in room
         try:
             _ = self.sio.call("client_quit", {"reason": "gui_quit"}, timeout=2.0)
         except Exception:
-            try:
-                self.sio.emit("client_quit", {"reason": "gui_quit"})
-            except Exception:
-                pass
-        try:
-            self.sio.disconnect()
-        except Exception:
-            pass
+            try: self.sio.emit("client_quit", {"reason": "gui_quit"})
+            except Exception: pass
+        try: self.sio.disconnect()
+        except Exception: pass
         self.root.destroy()
 
     def _on_close(self):
@@ -701,99 +771,50 @@ class ChatGUI:
         nm = simpledialog.askstring("Create Room", "Room name:", parent=self.root)
         if not nm:
             return
-        try:
-            self.sio.emit("announce_pubkey", {"pubkey_pem": self.pub_pem})
-        except Exception:
-            pass
+        try: self.sio.emit("announce_pubkey", {"pubkey_pem": self.pub_pem})
+        except Exception: pass
         self.sio.emit("create_room", {"name": nm})
 
     def _join_selected_room(self):
         sel = self.rooms_list.curselection()
         if not sel:
-            messagebox.showinfo("Join", "Select a room first.", parent=self.root)
-            return
+            messagebox.showinfo("Join", "Select a room first.", parent=self.root); return
         rid = list(self.rooms.keys())[sel[0]]
-        try:
-            self.sio.emit("announce_pubkey", {"pubkey_pem": self.pub_pem})
-        except Exception:
-            pass
+        try: self.sio.emit("announce_pubkey", {"pubkey_pem": self.pub_pem})
+        except Exception: pass
         self.sio.emit("request_join", {"room_id": rid})
 
     def _handle_request(self, approve: bool):
-        sel = self.pending_list.curselection()
+        sel = self.req_list.curselection()
         if not sel:
-            messagebox.showinfo("Requests", "Select a request first.", parent=self.root)
             return
-        idx = sel[0]
-        try:
-            req = self.pending_requests.pop(idx)
-        except IndexError:
-            return
-        self.pending_list.delete(idx)
-
-        rid = req["room_id"]
-        rcid = req["requester_cid"]
-        rname = req.get("requester_username", "user")
-        rlabel = self.rooms.get(rid, {}).get("name", rid[:6])
-
+        # resolve the selected pending request
+        key = list(self.pending_requests.keys())[sel[0]]
+        req = self.pending_requests.pop(key)
+        self._render_requests()
+        rid = req["room_id"]; rcid = req["requester_cid"]
         try:
             self.sio.emit("decide_join", {"room_id": rid, "requester_cid": rcid, "approve": approve})
         except Exception:
             pass
-
-        if not approve:
-            self._append(f"[i] Denied {rname} for '{rlabel}'.")
-            return
-
-        key = self.room_keys.get(rid)
-        if not key:
-            key = os.urandom(32)
-            epoch = int(self.room_epoch.get(rid, 1))
-            self._set_room_key(rid, epoch, key)
-        epoch = int(self.room_epoch.get(rid, 1))
-
-        try:
-            self.sio.emit("announce_pubkey", {"pubkey_pem": self.pub_pem})
-        except Exception:
-            pass
-
-        pem = (self.peers.get(rcid) or {}).get("pubkey_pem")
-        if not pem:
-            try:
-                resp = self.sio.call("list_users", timeout=2.0)
-                if isinstance(resp, dict):
-                    self.peers.clear()
-                    for u in resp.get("users", []):
-                        cid = u.get("cid")
-                        if cid:
-                            self.peers[cid] = {
-                                "username": u.get("username") or "user",
-                                "pubkey_pem": u.get("pubkey_pem"),
-                                "sid": u.get("sid"),
-                                "key": None
-                            }
-                    pem = (self.peers.get(rcid) or {}).get("pubkey_pem")
-            except Exception:
-                pem = None
-
-        if not pem:
-            self._append("[!] Cannot share room key: requester has no pubkey announced.")
-            return
-
-        try:
+        if approve:
+            # after server confirms, owner should share the room key
+            k = self.room_keys.get(rid) or os.urandom(32)
+            self.room_keys[rid] = k
+            # find requester's pubkey via peers (by cid)
+            rec = self.peers.get(rcid)
+            pem = rec.get("pubkey_pem") if rec else None
+            if not pem:
+                self._append("[!] Cannot share room key: requester has no pubkey announced."); return
             peer_pub = load_public_key_pem(pem)
             salt = _salt_from_pubkeys(self.pub_pem, pem) if USE_SALT else None
             ecdh = derive_shared_key(self.priv, peer_pub, salt=salt)
-            bundle = aesgcm_encrypt(ecdh, key, aad=AAD_COMPAT)
-            self.sio.emit("room_key_push", {
-                "room_id": rid,
-                "dest_cid": rcid,
-                "bundle": bundle.__dict__,
-                "key_epoch": epoch,
-            })
-            self._append(f"[i] Approved {rname}; room key (epoch {epoch}) shared.")
-        except Exception as e:
-            self._append(f"[!] Failed to send room key: {e}")
+            b = aesgcm_encrypt(ecdh, k, aad=AAD_COMPAT)
+            try:
+                self.sio.emit("room_key_push", {"room_id": rid, "dest_cid": rcid, "bundle": b.__dict__})
+                self._append("[i] Room key shared.")
+            except Exception as e:
+                self._append(f"[!] Failed to send room key: {e}")
 
 def main():
     root = tk.Tk(); root.withdraw()

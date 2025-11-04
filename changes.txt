@@ -1,3 +1,6 @@
+slither_v7
+    Implemented kick feature
+    Updated room controls for owner only
 slither_v6
     Added Key refresh (2min intervals)
     Implemented controlled key distrobution using Rooms
