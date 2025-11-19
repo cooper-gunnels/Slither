@@ -1,3 +1,9 @@
+slither_v8
+    Overhauled the GUI (made it cooler). 
+    Integrated crypto_utils.py into client.py
+    Changed from sending raw strings to standard json payload format.
+    Added user 2FA using unique SID key hashes.
+    Packaged client into exe file. 
 slither_v7
     Implemented kick feature
     Updated room controls for owner only
