@@ -1,3 +1,13 @@
+# Slither - Encrypted Chat Application
+
+## Introduction & Design
+Slither is a secure, real-time messaging application designed to facilitate private communication over local or public networks.
+
+The system is built on a **Client-Server architecture** that prioritizes speed and security:
+* **Real-Time Relay:** The core of the application is a **Flask + Socket.IO** server that acts as a central hub. It maintains active connections and instantly broadcasts messages to all users in the chat room without storing them permanently.
+* **Encrypted Payloads:** To ensure privacy, messages are encrypted before transmission. The server relays these encrypted packets, ensuring that the message content remains secure during transit.
+---
+
 # Slither Client - Installation & Setup
 
 This directory contains the client-side code for the Slither encrypted chat application. The client relies on a server to act as a real-time relay for encrypted messages between clients using Flask and Socket.IO.
@@ -108,3 +118,16 @@ If you want to host this server so other computers can access it (e.g., on a loc
 - **To Allow External Connections:** 
 
     ```HOST = os.getenv("CHAT_HOST", "0.0.0.0")```. 
+
+---
+
+# Authors 
+**Project Team:**
+
+-   Cooper Gunnels
+
+-   Sumner Kirby
+
+-   Ryan King
+
+**Rights:** All rights reserved. This application was developed for educational purposes to demonstrate secure network programming concepts.
